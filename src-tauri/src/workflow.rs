@@ -1,0 +1,970 @@
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static RUN_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Language {
+    Rust,
+    C,
+    Python,
+}
+
+#[derive(Deserialize)]
+pub struct WorkflowRequest {
+    language: Language,
+    nodes: Vec<WorkflowNode>,
+    #[serde(default)]
+    edges: Vec<WorkflowEdge>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowNode {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    data: NodeData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeData {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    seconds: f64,
+    #[serde(default)]
+    variable_name: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    condition_value: String,
+    #[serde(default = "default_operator")]
+    operator: String,
+    #[serde(default)]
+    then_code: String,
+    #[serde(default)]
+    else_code: String,
+    #[serde(default)]
+    start: i64,
+    #[serde(default = "default_loop_end")]
+    end: i64,
+    #[serde(default)]
+    body_code: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    append: bool,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    executable: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+fn default_operator() -> String {
+    "equals".into()
+}
+
+fn default_loop_end() -> i64 {
+    3
+}
+
+#[derive(Deserialize)]
+struct WorkflowEdge {
+    source: String,
+    target: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct RunResult {
+    message: String,
+    workspace: String,
+}
+
+#[tauri::command]
+pub fn run_workflow(request: WorkflowRequest) -> Result<RunResult, String> {
+    if request.nodes.is_empty() {
+        return Err("Add at least one block before running the workflow.".into());
+    }
+
+    let ordered = topological_order(&request.nodes, &request.edges)?;
+    let source = generate_source(request.language, &ordered)?;
+    let workspace = create_workspace()?;
+    let (source_path, executable, compile_args, runner) = match request.language {
+        Language::Rust => (
+            workspace.join("main.rs"),
+            workspace.join("workflow-bin"),
+            vec![
+                "main.rs".to_string(),
+                "-o".to_string(),
+                "workflow-bin".to_string(),
+            ],
+            "rustc",
+        ),
+        Language::C => (
+            workspace.join("main.c"),
+            workspace.join("workflow-bin"),
+            vec![
+                "main.c".to_string(),
+                "-o".to_string(),
+                "workflow-bin".to_string(),
+            ],
+            "gcc",
+        ),
+        Language::Python => (
+            workspace.join("main.py"),
+            workspace.join("main.py"),
+            Vec::new(),
+            "python3",
+        ),
+    };
+
+    write_restricted(&source_path, source.as_bytes())?;
+
+    if !compile_args.is_empty() {
+        let output = Command::new(runner)
+            .args(&compile_args)
+            .current_dir(&workspace)
+            .output()
+            .map_err(|error| {
+                format!(
+                    "Could not start {runner}. Install the selected toolchain and retry: {error}"
+                )
+            })?;
+        if !output.status.success() {
+            let _ = fs::remove_dir_all(&workspace);
+            return Err(format!(
+                "{runner} failed:\n{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+
+    let terminal = find_terminal().ok_or_else(|| {
+        format!(
+            "No supported terminal found. Install alacritty, kitty, gnome-terminal, or xterm. Workflow files are in {}",
+            workspace.display()
+        )
+    })?;
+    launch_terminal(
+        &terminal,
+        &workspace,
+        &executable,
+        matches!(request.language, Language::Python),
+    )?;
+
+    Ok(RunResult {
+        message: format!("Workflow launched in {}.", terminal.name),
+        workspace: workspace.display().to_string(),
+    })
+}
+
+fn topological_order<'a>(
+    nodes: &'a [WorkflowNode],
+    edges: &[WorkflowEdge],
+) -> Result<Vec<&'a WorkflowNode>, String> {
+    let mut by_id = HashMap::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        if by_id.insert(node.id.as_str(), index).is_some() {
+            return Err(format!("Duplicate block id: {}", node.id));
+        }
+    }
+
+    let mut outgoing = vec![Vec::new(); nodes.len()];
+    let mut indegree = vec![0usize; nodes.len()];
+    for edge in edges {
+        let source = *by_id
+            .get(edge.source.as_str())
+            .ok_or_else(|| format!("Connection references missing block {}.", edge.source))?;
+        let target = *by_id
+            .get(edge.target.as_str())
+            .ok_or_else(|| format!("Connection references missing block {}.", edge.target))?;
+        outgoing[source].push(target);
+        indegree[target] += 1;
+    }
+
+    let mut ready: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, degree)| (*degree == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(nodes.len());
+    while let Some(index) = ready.pop_front() {
+        ordered.push(&nodes[index]);
+        for &target in &outgoing[index] {
+            indegree[target] -= 1;
+            if indegree[target] == 0 {
+                ready.push_back(target);
+            }
+        }
+    }
+    if ordered.len() != nodes.len() {
+        return Err(
+            "Workflow connections contain a cycle. Remove a connection and try again.".into(),
+        );
+    }
+    Ok(ordered)
+}
+
+fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String, String> {
+    let mut body = String::new();
+    let mut variables = std::collections::HashSet::new();
+    for node in nodes {
+        let fields = [
+            node.data.code.as_str(),
+            node.data.variable_name.as_str(),
+            node.data.value.as_str(),
+            node.data.condition_value.as_str(),
+            node.data.then_code.as_str(),
+            node.data.else_code.as_str(),
+            node.data.body_code.as_str(),
+            node.data.path.as_str(),
+            node.data.content.as_str(),
+            node.data.title.as_str(),
+            node.data.message.as_str(),
+            node.data.executable.as_str(),
+        ];
+        if fields.iter().any(|field| field.contains('\0'))
+            || node.data.args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(format!("Block {} contains a NUL character.", node.id));
+        }
+        match node.kind.as_str() {
+            "codeNode" => {
+                if node.data.code.trim().is_empty() {
+                    continue;
+                }
+                body.push_str(&node.data.code);
+                body.push('\n');
+            }
+            "delayNode" => {
+                if !node.data.seconds.is_finite() || !(0.0..=86_400.0).contains(&node.data.seconds)
+                {
+                    return Err(format!(
+                        "Delay block {} must be between 0 and 86400 seconds.",
+                        node.id
+                    ));
+                }
+                let seconds = node.data.seconds;
+                match language {
+                    Language::Rust => body.push_str(&format!(
+                        "std::thread::sleep(std::time::Duration::from_secs_f64({seconds}));\n"
+                    )),
+                    Language::C => {
+                        body.push_str(&format!("usleep((useconds_t)({seconds} * 1000000));\n"))
+                    }
+                    Language::Python => body.push_str(&format!("time.sleep({seconds})\n")),
+                }
+            }
+            "variableNode" => {
+                let name = validate_identifier(&node.data.variable_name, &node.id)?;
+                let literal = string_literal(language, &node.data.value);
+                let first_definition = variables.insert(name.to_string());
+                match language {
+                    Language::Rust => {
+                        if first_definition {
+                            body.push_str(&format!("let mut {name} = {literal}.to_string();\n"));
+                        } else {
+                            body.push_str(&format!("{name} = {literal}.to_string();\n"));
+                        }
+                    }
+                    Language::C => {
+                        if first_definition {
+                            body.push_str(&format!("char *{name} = strdup({literal});\n"));
+                        } else {
+                            body.push_str(&format!("free({name}); {name} = strdup({literal});\n"));
+                        }
+                    }
+                    Language::Python => body.push_str(&format!("{name} = {literal}\n")),
+                }
+            }
+            "ifNode" => {
+                let name = validate_identifier(&node.data.variable_name, &node.id)?;
+                if !variables.contains(name) {
+                    return Err(format!(
+                        "If block {} references undefined variable '{name}'.",
+                        node.id
+                    ));
+                }
+                let value = string_literal(language, &node.data.condition_value);
+                let condition = match (language, node.data.operator.as_str()) {
+                    (_, "truthy") => match language {
+                        Language::Rust => format!("!{name}.is_empty()"),
+                        Language::C => format!("{name}[0] != '\\0'"),
+                        Language::Python => name.to_string(),
+                    },
+                    (Language::Rust, "equals") => format!("{name} == {value}"),
+                    (Language::Rust, "notEquals") => format!("{name} != {value}"),
+                    (Language::Rust, "contains") => format!("{name}.contains({value})"),
+                    (Language::C, "equals") => format!("strcmp({name}, {value}) == 0"),
+                    (Language::C, "notEquals") => format!("strcmp({name}, {value}) != 0"),
+                    (Language::C, "contains") => format!("strstr({name}, {value}) != NULL"),
+                    (Language::Python, "equals") => format!("{name} == {value}"),
+                    (Language::Python, "notEquals") => format!("{name} != {value}"),
+                    (Language::Python, "contains") => format!("{value} in {name}"),
+                    _ => return Err(format!("If block {} has an unsupported operator.", node.id)),
+                };
+                match language {
+                    Language::Rust | Language::C => {
+                        body.push_str(&format!("if ({condition}) {{\n"));
+                        append_indented(&mut body, &node.data.then_code, 4, language);
+                        if !node.data.else_code.trim().is_empty() {
+                            body.push_str("} else {\n");
+                            append_indented(&mut body, &node.data.else_code, 4, language);
+                        }
+                        body.push_str("}\n");
+                    }
+                    Language::Python => {
+                        body.push_str(&format!("if {condition}:\n"));
+                        append_indented(&mut body, &node.data.then_code, 4, language);
+                        if !node.data.else_code.trim().is_empty() {
+                            body.push_str("else:\n");
+                            append_indented(&mut body, &node.data.else_code, 4, language);
+                        }
+                    }
+                }
+            }
+            "loopNode" => {
+                let name = validate_identifier(&node.data.variable_name, &node.id)?;
+                if node
+                    .data
+                    .end
+                    .checked_sub(node.data.start)
+                    .is_none_or(|length| length > 1_000_000 || length < 0)
+                {
+                    return Err(format!(
+                        "Loop block {} must have a range no larger than one million.",
+                        node.id
+                    ));
+                }
+                match language {
+                    Language::Rust => body.push_str(&format!(
+                        "for {name} in {}..{} {{\n",
+                        node.data.start, node.data.end
+                    )),
+                    Language::C => body.push_str(&format!(
+                        "for (long {name} = {}; {name} < {}; ++{name}) {{\n",
+                        node.data.start, node.data.end
+                    )),
+                    Language::Python => body.push_str(&format!(
+                        "for {name} in range({}, {}):\n",
+                        node.data.start, node.data.end
+                    )),
+                }
+                append_indented(&mut body, &node.data.body_code, 4, language);
+                if matches!(language, Language::Rust | Language::C) {
+                    body.push_str("}\n");
+                }
+            }
+            "readFileNode" => {
+                let name = validate_identifier(&node.data.variable_name, &node.id)?;
+                validate_path(&node.data.path, &node.id)?;
+                let path = string_literal(language, &node.data.path);
+                let first_definition = variables.insert(name.to_string());
+                match language {
+                    Language::Rust => {
+                        if first_definition {
+                            body.push_str(&format!("let mut {name} = std::fs::read_to_string({path}).expect(\"read file\");\n"));
+                        } else {
+                            body.push_str(&format!(
+                                "{name} = std::fs::read_to_string({path}).expect(\"read file\");\n"
+                            ));
+                        }
+                    }
+                    Language::C => {
+                        if first_definition {
+                            body.push_str(&format!("char *{name} = read_file({path});\n"));
+                        } else {
+                            body.push_str(&format!("free({name}); {name} = read_file({path});\n"));
+                        }
+                    }
+                    Language::Python => body.push_str(&format!(
+                        "{name} = open({path}, encoding=\"utf-8\").read()\n"
+                    )),
+                }
+            }
+            "writeFileNode" => {
+                validate_path(&node.data.path, &node.id)?;
+                let path = string_literal(language, &node.data.path);
+                let content = string_literal(language, &node.data.content);
+                match language {
+                    Language::Rust if node.data.append => body.push_str(&format!(
+                        "{{ use std::io::Write as _; let mut f = std::fs::OpenOptions::new().create(true).append(true).open({path}).expect(\"open file\"); f.write_all({content}.as_bytes()).expect(\"append file\"); }}\n"
+                    )),
+                    Language::Rust => body.push_str(&format!("std::fs::write({path}, {content}).expect(\"write file\");\n")),
+                    Language::C => body.push_str(&format!(
+                        "write_file({path}, {content}, {});\n",
+                        if node.data.append { "1" } else { "0" }
+                    )),
+                    Language::Python => body.push_str(&format!(
+                        "with open({path}, \"{}\", encoding=\"utf-8\") as f: f.write({content})\n",
+                        if node.data.append { "a" } else { "w" }
+                    )),
+                }
+            }
+            "notifyNode" => {
+                if node.data.title.is_empty() {
+                    return Err(format!("Notification block {} needs a title.", node.id));
+                }
+                body.push_str(&process_source(
+                    language,
+                    "notify-send",
+                    &[node.data.title.clone(), node.data.message.clone()],
+                ));
+            }
+            "processNode" => {
+                if node.data.executable.is_empty() || node.data.executable.contains('\0') {
+                    return Err(format!(
+                        "Process block {} needs a valid executable.",
+                        node.id
+                    ));
+                }
+                body.push_str(&process_source(
+                    language,
+                    &node.data.executable,
+                    &node.data.args,
+                ));
+            }
+            kind => {
+                return Err(format!(
+                    "Block type '{kind}' is not supported by this MVP yet."
+                ))
+            }
+        }
+    }
+    if body.trim().is_empty() {
+        return Err("Add code or a delay block before running the workflow.".into());
+    }
+
+    Ok(match language {
+        Language::Rust => format!("fn main() {{\n{body}\n}}\n"),
+        Language::C => format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/wait.h>\n\n{C_HELPERS}\nint main(void) {{\n{body}\n    return 0;\n}}\n"
+        ),
+        Language::Python => format!("import time\nimport subprocess\n\n{body}"),
+    })
+}
+
+const C_HELPERS: &str = r#"static int run_command(char **argv) {
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(1); }
+    if (pid == 0) { execvp(argv[0], argv); perror("execvp"); _exit(127); }
+    int status;
+    if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); exit(1); }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+static char *read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror("fopen"); exit(1); }
+    if (fseek(f, 0, SEEK_END) != 0) { perror("fseek"); exit(1); }
+    long size = ftell(f);
+    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { perror("ftell"); exit(1); }
+    char *data = malloc((size_t)size + 1);
+    if (!data) { perror("malloc"); exit(1); }
+    size_t read_count = fread(data, 1, (size_t)size, f);
+    if (read_count != (size_t)size || ferror(f)) { perror("fread"); exit(1); }
+    data[read_count] = '\0';
+    fclose(f);
+    return data;
+}
+static void write_file(const char *path, const char *content, int append) {
+    FILE *f = fopen(path, append ? "ab" : "wb");
+    if (!f) { perror("fopen"); exit(1); }
+    size_t len = strlen(content);
+    if (fwrite(content, 1, len, f) != len || fclose(f) != 0) { perror("fwrite"); exit(1); }
+}"#;
+
+fn validate_identifier<'a>(name: &'a str, node_id: &str) -> Result<&'a str, String> {
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "Block {node_id} needs a variable name starting with a letter or underscore."
+        ));
+    }
+    const RESERVED: &[&str] = &[
+        "and", "as", "assert", "async", "await", "auto", "bool", "break", "case", "char", "class",
+        "const", "continue", "def", "del", "do", "double", "dyn", "else", "enum", "except",
+        "extern", "false", "finally", "float", "fn", "for", "from", "global", "if", "impl",
+        "import", "in", "int", "is", "lambda", "let", "long", "loop", "match", "mod", "move",
+        "mut", "None", "nonlocal", "not", "or", "pass", "pub", "raise", "ref", "register",
+        "restrict", "return", "self", "Self", "short", "signed", "sizeof", "static", "struct",
+        "super", "switch", "trait", "true", "try", "type", "typedef", "union", "unsigned",
+        "unsafe", "use", "void", "volatile", "where", "while", "with", "yield",
+    ];
+    if RESERVED.contains(&name) {
+        return Err(format!(
+            "Block {node_id} uses reserved word '{name}' as a variable name."
+        ));
+    }
+    Ok(name)
+}
+
+fn validate_path(path: &str, node_id: &str) -> Result<(), String> {
+    if path.trim().is_empty() || path.contains('\0') {
+        return Err(format!("File block {node_id} needs a valid path."));
+    }
+    Ok(())
+}
+
+fn string_literal(language: Language, value: &str) -> String {
+    match language {
+        Language::Rust => format!("{value:?}"),
+        Language::C => {
+            let mut quoted = String::from("\"");
+            for byte in value.bytes() {
+                match byte {
+                    b'"' => quoted.push_str("\\\""),
+                    b'\\' => quoted.push_str("\\\\"),
+                    b'\n' => quoted.push_str("\\n"),
+                    b'\r' => quoted.push_str("\\r"),
+                    b'\t' => quoted.push_str("\\t"),
+                    0x20..=0x7e => quoted.push(byte as char),
+                    _ => quoted.push_str(&format!("\\{byte:03o}")),
+                }
+            }
+            quoted.push('"');
+            quoted
+        }
+        Language::Python => {
+            let mut quoted = String::from("\"");
+            for ch in value.chars() {
+                match ch {
+                    '"' => quoted.push_str("\\\""),
+                    '\\' => quoted.push_str("\\\\"),
+                    '\n' => quoted.push_str("\\n"),
+                    '\r' => quoted.push_str("\\r"),
+                    '\t' => quoted.push_str("\\t"),
+                    ch if ch.is_control() => quoted.push_str(&format!("\\u{:04x}", ch as u32)),
+                    ch => quoted.push(ch),
+                }
+            }
+            quoted.push('"');
+            quoted
+        }
+    }
+}
+
+fn append_indented(target: &mut String, code: &str, spaces: usize, language: Language) {
+    if code.trim().is_empty() {
+        if matches!(language, Language::Python) {
+            target.push_str(&" ".repeat(spaces));
+            target.push_str("pass\n");
+        }
+        return;
+    }
+    for line in code.lines() {
+        target.push_str(&" ".repeat(spaces));
+        target.push_str(line);
+        target.push('\n');
+    }
+}
+
+fn process_source(language: Language, executable: &str, args: &[String]) -> String {
+    let values = std::iter::once(executable).chain(args.iter().map(String::as_str));
+    match language {
+        Language::Rust => {
+            let args = args
+                .iter()
+                .map(|arg| format!("{arg:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let args = if args.is_empty() {
+                "&[] as &[&str]".to_string()
+            } else {
+                format!("[{args}]")
+            };
+            format!("{{ let status = std::process::Command::new({executable:?}).args({args}).status().expect(\"start process\"); if !status.success() {{ std::process::exit(status.code().unwrap_or(1)); }} }}\n")
+        }
+        Language::C => {
+            let argv = values
+                .map(|arg| string_literal(Language::C, arg))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{ char *argv[] = {{{argv}, NULL}}; int status = run_command(argv); if (status != 0) return status; }}\n")
+        }
+        Language::Python => {
+            let argv = values
+                .map(|arg| string_literal(Language::Python, arg))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("subprocess.run([{argv}], check=True)\n")
+        }
+    }
+}
+
+struct Terminal {
+    name: &'static str,
+    path: PathBuf,
+}
+
+fn find_terminal() -> Option<Terminal> {
+    [
+        ("alacritty", "alacritty"),
+        ("kitty", "kitty"),
+        ("gnome-terminal", "gnome-terminal"),
+        ("xterm", "xterm"),
+    ]
+    .into_iter()
+    .find_map(|(name, executable)| find_in_path(executable).map(|path| Terminal { name, path }))
+}
+
+fn find_in_path(executable: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|directory| directory.join(executable))
+        .find(|path| path.is_file())
+}
+
+fn launch_terminal(
+    terminal: &Terminal,
+    workspace: &Path,
+    executable: &Path,
+    is_python: bool,
+) -> Result<(), String> {
+    let command = if is_python {
+        let python =
+            find_in_path("python3").ok_or_else(|| "Could not find python3 on PATH.".to_string())?;
+        format!(
+            "{} {}",
+            shell_quote(&python.display().to_string()),
+            shell_quote(&executable.display().to_string())
+        )
+    } else {
+        "./workflow-bin".to_string()
+    };
+    let script = format!(
+        "cd {} && {command}; status=$?; printf '\\nWorkflow exited with code %s. Press Enter to close.' \"$status\"; read -r _",
+        shell_quote(&workspace.display().to_string())
+    );
+    let mut process = Command::new(&terminal.path);
+    match terminal.name {
+        "alacritty" | "kitty" => {
+            process.args(["-e", "sh", "-lc", &script]);
+        }
+        "gnome-terminal" => {
+            process.args(["--", "sh", "-lc", &script]);
+        }
+        "xterm" => {
+            process.args(["-e", "sh", "-lc", &script]);
+        }
+        _ => return Err("Unsupported terminal configuration.".into()),
+    }
+    process
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Failed to launch {}: {error}", terminal.name))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn create_workspace() -> Result<PathBuf, String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("System clock error: {error}"))?
+        .as_nanos();
+    let path = env::temp_dir().join(format!(
+        "nexusflow-{}-{timestamp}-{}",
+        std::process::id(),
+        RUN_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&path).map_err(|error| format!("Could not create workspace: {error}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure workspace permissions: {error}"))?;
+    }
+    Ok(path)
+}
+
+fn write_restricted(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Could not create workflow source file: {error}"))?;
+    file.write_all(contents)
+        .map_err(|error| format!("Could not write workflow source file: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, kind: &str, code: &str, seconds: f64) -> WorkflowNode {
+        WorkflowNode {
+            id: id.into(),
+            kind: kind.into(),
+            data: NodeData {
+                code: code.into(),
+                seconds,
+                variable_name: String::new(),
+                value: String::new(),
+                condition_value: String::new(),
+                operator: "equals".into(),
+                then_code: String::new(),
+                else_code: String::new(),
+                start: 0,
+                end: 3,
+                body_code: String::new(),
+                path: String::new(),
+                content: String::new(),
+                append: false,
+                title: String::new(),
+                message: String::new(),
+                executable: String::new(),
+                args: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn orders_blocks_by_connections() {
+        let nodes = [
+            node("last", "codeNode", "println!(\"last\");", 0.0),
+            node("first", "codeNode", "println!(\"first\");", 0.0),
+        ];
+        let edges = [WorkflowEdge {
+            source: "first".into(),
+            target: "last".into(),
+        }];
+
+        let ordered = topological_order(&nodes, &edges).unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|block| block.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+    }
+
+    #[test]
+    fn rejects_cycles() {
+        let nodes = [
+            node("a", "codeNode", "a();", 0.0),
+            node("b", "codeNode", "b();", 0.0),
+        ];
+        let edges = [
+            WorkflowEdge {
+                source: "a".into(),
+                target: "b".into(),
+            },
+            WorkflowEdge {
+                source: "b".into(),
+                target: "a".into(),
+            },
+        ];
+
+        assert!(topological_order(&nodes, &edges).is_err());
+    }
+
+    #[test]
+    fn generates_language_specific_workflow_source() {
+        let code = node("code", "codeNode", "println!(\"hello\");", 0.0);
+        let delay = node("wait", "delayNode", "", 0.5);
+        let nodes = [&code, &delay];
+
+        let rust = generate_source(Language::Rust, &nodes).unwrap();
+        assert!(rust.contains("fn main()"));
+        assert!(rust.contains("Duration::from_secs_f64(0.5)"));
+
+        let python = generate_source(Language::Python, &nodes).unwrap();
+        assert!(python.contains("import time"));
+        assert!(python.contains("time.sleep(0.5)"));
+    }
+
+    #[test]
+    fn rejects_invalid_delay_values() {
+        let delay = node("wait", "delayNode", "", f64::NAN);
+        assert!(generate_source(Language::Python, &[&delay]).is_err());
+    }
+
+    #[test]
+    fn generates_variables_branches_loops_and_file_actions() {
+        let mut variable = node("value", "variableNode", "", 0.0);
+        variable.data.variable_name = "greeting".into();
+        variable.data.value = "hello".into();
+
+        let mut branch = node("branch", "ifNode", "", 0.0);
+        branch.data.variable_name = "greeting".into();
+        branch.data.condition_value = "hello".into();
+        branch.data.then_code = "print(greeting)".into();
+        branch.data.else_code = "print('other')".into();
+
+        let mut loop_block = node("loop", "loopNode", "", 0.0);
+        loop_block.data.variable_name = "index".into();
+        loop_block.data.start = 1;
+        loop_block.data.end = 4;
+        loop_block.data.body_code = "print(index)".into();
+
+        let mut write = node("write", "writeFileNode", "", 0.0);
+        write.data.path = "/tmp/nexusflow-test.txt".into();
+        write.data.content = "quoted \"text\"".into();
+        write.data.append = true;
+
+        let nodes = [&variable, &branch, &loop_block, &write];
+        let python = generate_source(Language::Python, &nodes).unwrap();
+        assert!(python.contains("greeting = \"hello\""));
+        assert!(python.contains("if greeting == \"hello\":"));
+        assert!(python.contains("for index in range(1, 4):"));
+        assert!(python.contains("open(\"/tmp/nexusflow-test.txt\", \"a\""));
+        assert!(python.contains("quoted \\\"text\\\""));
+
+        let rust = generate_source(Language::Rust, &nodes).unwrap();
+        assert!(rust.contains("let mut greeting = \"hello\".to_string()"));
+        assert!(rust.contains("for index in 1..4"));
+
+        let c = generate_source(Language::C, &nodes).unwrap();
+        assert!(c.contains("strcmp(greeting, \"hello\") == 0"));
+        assert!(c.contains("for (long index = 1; index < 4; ++index)"));
+        assert!(c.contains("write_file(\"/tmp/nexusflow-test.txt\""));
+    }
+
+    #[test]
+    fn process_arguments_are_generated_without_a_shell() {
+        let mut process = node("proc", "processNode", "", 0.0);
+        process.data.executable = "printf".into();
+        process.data.args = vec!["%s".into(), "argument with spaces".into()];
+        let source = generate_source(Language::Python, &[&process]).unwrap();
+        assert!(source.contains(
+            "subprocess.run([\"printf\", \"%s\", \"argument with spaces\"], check=True)"
+        ));
+        assert!(!source.contains("shell=True"));
+
+        let rust = generate_source(Language::Rust, &[&process]).unwrap();
+        assert!(rust.contains("Command::new(\"printf\").args([\"%s\", \"argument with spaces\"])"));
+    }
+
+    #[test]
+    fn rejects_invalid_variable_references_and_paths() {
+        let mut branch = node("branch", "ifNode", "", 0.0);
+        branch.data.variable_name = "missing".into();
+        assert!(generate_source(Language::Python, &[&branch]).is_err());
+
+        let mut file = node("file", "writeFileNode", "", 0.0);
+        file.data.path = String::new();
+        assert!(generate_source(Language::Python, &[&file]).is_err());
+
+        let mut invalid_name = node("value", "variableNode", "", 0.0);
+        invalid_name.data.variable_name = "fn".into();
+        assert!(generate_source(Language::Rust, &[&invalid_name]).is_err());
+    }
+
+    #[test]
+    fn generated_actions_compile_for_available_toolchains() {
+        let mut variable = node("value", "variableNode", "", 0.0);
+        variable.data.variable_name = "greeting".into();
+        variable.data.value = "hello".into();
+
+        let mut branch = node("branch", "ifNode", "", 0.0);
+        branch.data.variable_name = "greeting".into();
+        branch.data.condition_value = "hello".into();
+        branch.data.else_code = String::new();
+        let mut loop_block = node("loop", "loopNode", "", 0.0);
+        loop_block.data.variable_name = "index".into();
+        loop_block.data.end = 2;
+
+        let mut file = node("write", "writeFileNode", "", 0.0);
+        file.data.content = "hello".into();
+
+        let mut read = node("read", "readFileNode", "", 0.0);
+        read.data.variable_name = "read_text".into();
+        let mut process = node("process", "processNode", "", 0.0);
+        process.data.executable = "true".into();
+
+        for (language, compiler, source_name, output_name) in [
+            (Language::Rust, "rustc", "main.rs", "workflow-bin"),
+            (Language::C, "gcc", "main.c", "workflow-bin"),
+            (Language::Python, "python3", "main.py", "main.py"),
+        ] {
+            let Some(compiler) = find_in_path(compiler) else {
+                continue;
+            };
+            let workspace = create_workspace().unwrap();
+            let written_path = workspace.join("output.txt").display().to_string();
+            file.data.path = written_path.clone();
+            read.data.path = written_path;
+            match language {
+                Language::Rust => {
+                    branch.data.then_code = "println!(\"condition\");".into();
+                    loop_block.data.body_code = "println!(\"{index}\");".into();
+                }
+                Language::C => {
+                    branch.data.then_code = "puts(\"condition\");".into();
+                    loop_block.data.body_code = "printf(\"%ld\\\\n\", index);".into();
+                }
+                Language::Python => {
+                    branch.data.then_code = "print(\"condition\")".into();
+                    loop_block.data.body_code = "print(index)".into();
+                }
+            }
+            let nodes = [&variable, &branch, &loop_block, &file, &read, &process];
+            let source = generate_source(language, &nodes).unwrap();
+            fs::write(workspace.join(source_name), source).unwrap();
+            let mut command = Command::new(&compiler);
+            match language {
+                Language::Rust | Language::C => {
+                    command.args([source_name, "-o", output_name]);
+                }
+                Language::Python => {
+                    command.args(["-m", "py_compile", source_name]);
+                }
+            }
+            let output = command.current_dir(&workspace).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{} source did not compile:\n{}",
+                source_name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let output = match language {
+                Language::Rust | Language::C => Command::new(workspace.join(output_name))
+                    .current_dir(&workspace)
+                    .output()
+                    .unwrap(),
+                Language::Python => Command::new(&compiler)
+                    .args([source_name])
+                    .current_dir(&workspace)
+                    .output()
+                    .unwrap(),
+            };
+            assert!(
+                output.status.success(),
+                "{} workflow did not run:\n{}",
+                source_name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read_to_string(&file.data.path).unwrap(), "hello");
+            let _ = fs::remove_dir_all(&workspace);
+        }
+    }
+}
