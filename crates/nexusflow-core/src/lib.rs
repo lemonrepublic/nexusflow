@@ -7,12 +7,20 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-    sync::mpsc::{self, Sender},
+    sync::mpsc::{self, Sender, SyncSender},
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod block;
+pub mod catalog;
 pub mod dag;
+pub use block::{
+    export_rust_file, format_f64_literal, load_program_json, render_standalone_rust,
+    run_blocks_live, save_program_json, transpile_blocks, transpile_blocks_to_rust, Block,
+    BlockEditor, BlockProgram,
+};
+pub use catalog::{all_block_presets, BlockCategory, BlockPreset, PresetKind};
 pub use dag::{DagEditor, GraphState};
 
 static RUN_ID: AtomicU64 = AtomicU64::new(0);
@@ -108,12 +116,27 @@ pub struct RunResult {
 
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
-    NodeStarted { id: String, label: String },
-    OutputLine { stream: &'static str, line: String },
-    NodeFinished { id: String, elapsed_ms: u128 },
-    NodeFailed { id: String, elapsed_ms: u128, message: String },
+    NodeStarted {
+        id: String,
+        label: String,
+    },
+    OutputLine {
+        stream: &'static str,
+        line: String,
+    },
+    NodeFinished {
+        id: String,
+        elapsed_ms: u128,
+    },
+    NodeFailed {
+        id: String,
+        elapsed_ms: u128,
+        message: String,
+    },
     WorkflowFinished,
-    WorkflowFailed { message: String },
+    WorkflowFailed {
+        message: String,
+    },
 }
 
 struct PreparedWorkflow {
@@ -274,7 +297,7 @@ fn run_workflow_live_inner(
         .stderr
         .take()
         .ok_or_else(|| "Could not capture workflow stderr.".to_string())?;
-    let (output_tx, output_rx) = mpsc::channel();
+    let (output_tx, output_rx) = mpsc::sync_channel(256);
     let stdout_reader = spawn_output_reader(stdout, "stdout", output_tx.clone());
     let stderr_reader = spawn_output_reader(stderr, "stderr", output_tx.clone());
     drop(output_tx);
@@ -383,14 +406,15 @@ fn parse_marker(line: &str, prefix: &str) -> Option<(MarkerKind, usize)> {
 fn spawn_output_reader<R>(
     reader: R,
     stream: &'static str,
-    tx: Sender<(&'static str, String)>,
+    tx: SyncSender<(&'static str, String)>,
 ) -> thread::JoinHandle<Result<(), String>>
 where
     R: std::io::Read + Send + 'static,
 {
     thread::spawn(move || {
         for line in BufReader::new(reader).lines() {
-            let line = line.map_err(|error| format!("Could not read workflow {stream}: {error}"))?;
+            let line =
+                line.map_err(|error| format!("Could not read workflow {stream}: {error}"))?;
             tx.send((stream, line))
                 .map_err(|_| format!("Workflow {stream} receiver disconnected."))?;
         }
@@ -863,7 +887,7 @@ fn append_indented(target: &mut String, code: &str, spaces: usize, language: Lan
     }
 }
 
-fn process_source(language: Language, executable: &str, args: &[String]) -> String {
+pub(crate) fn process_source(language: Language, executable: &str, args: &[String]) -> String {
     let values = std::iter::once(executable).chain(args.iter().map(String::as_str));
     match language {
         Language::Rust => {
@@ -1155,6 +1179,92 @@ mod tests {
 
         let rust = generate_source(Language::Rust, &[&process]).unwrap();
         assert!(rust.contains("Command::new(\"printf\").args([\"%s\", \"argument with spaces\"])"));
+    }
+
+    #[test]
+    fn live_execution_streams_output_and_node_lifecycle() {
+        let code = node(
+            "code",
+            "codeNode",
+            "println!(\"live-stdout\"); eprintln!(\"live-stderr\");",
+            0.0,
+        );
+        let delay = node("delay", "delayNode", "", 0.0);
+        let request = WorkflowRequest {
+            language: Language::Rust,
+            nodes: vec![code, delay],
+            edges: vec![WorkflowEdge {
+                source: "code".into(),
+                target: "delay".into(),
+            }],
+        };
+        let (tx, rx) = mpsc::channel();
+        let result = run_workflow_live(request, &tx).unwrap();
+        drop(tx);
+
+        let events: Vec<_> = rx.into_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::OutputLine {
+                stream: "stdout",
+                line
+            } if line == "live-stdout"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::OutputLine {
+                stream: "stderr",
+                line
+            } if line == "live-stderr"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::NodeStarted { id, .. } if id == "code"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::NodeFinished { id, .. } if id == "delay"
+        )));
+        assert!(matches!(events.last(), Some(StreamEvent::WorkflowFinished)));
+        fs::remove_dir_all(result.workspace).unwrap();
+    }
+
+    #[test]
+    fn live_execution_supports_c_and_python_runners() {
+        for (language, compiler, code) in [
+            (Language::C, "gcc", "puts(\"live-c-output\");"),
+            (Language::Python, "python3", "print(\"live-python-output\")"),
+        ] {
+            if find_in_path(compiler).is_none() {
+                continue;
+            }
+            let request = WorkflowRequest {
+                language,
+                nodes: vec![node("code", "codeNode", code, 0.0)],
+                edges: Vec::new(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let result = run_workflow_live(request, &tx).unwrap();
+            drop(tx);
+            let events: Vec<_> = rx.into_iter().collect();
+            let expected = match language {
+                Language::C => "live-c-output",
+                Language::Python => "live-python-output",
+                Language::Rust => unreachable!(),
+            };
+            assert!(events.iter().any(|event| matches!(
+                event,
+                StreamEvent::OutputLine {
+                    stream: "stdout",
+                    line
+                } if line == expected
+            )));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                StreamEvent::NodeFinished { id, .. } if id == "code"
+            )));
+            fs::remove_dir_all(result.workspace).unwrap();
+        }
     }
 
     #[test]

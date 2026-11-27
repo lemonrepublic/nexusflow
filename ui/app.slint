@@ -1,56 +1,416 @@
-import { Button, HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Button, ComboBox, HorizontalBox, LineEdit, ScrollView, TextEdit, VerticalBox } from "std-widgets.slint";
+
+export struct VisualBlock {
+    id: string,
+    kind: string,
+    title: string,
+    param: string,
+    status: string,
+    depth: int,
+    accent: color,
+}
 
 export component AppWindow inherits Window {
-    title: "NexusFlow";
-    preferred-width: 960px;
-    preferred-height: 600px;
-    background: #121212;
+    title: "NexusFlow — Block Coding";
+    preferred-width: 1220px;
+    preferred-height: 780px;
+    background: #101216;
 
-    in-out property <string> duration-text: "1.0";
-    in-out property <string> status-text: "Ready (Pure Rust + Slint)";
+    in-out property <[VisualBlock]> blocks: [];
+    in-out property <string> selected-block-id: "";
+    in-out property <string> selected-block-kind: "";
+    in-out property <string> editor-code: "";
+    in-out property <string> editor-timeout: "";
+    in-out property <string> param-input: "1.0";
+    in-out property <string> code-input: "";
+    in-out property <string> generated-rust: "";
+    in-out property <string> live-log: "Ready. Workflows run with your permissions and are not sandboxed.";
+    in-out property <string> nesting-target: "";
+    in-out property <string> language-name: "Rust";
     in-out property <bool> running: false;
+    in-out property <string> file-path: "workflow.nf.json";
+    in-out property <string> export-path: "exported_flow.rs";
+    in-out property <string> preset-search: "";
+    in-out property <string> selected-category: "All";
+    in-out property <[string]> preset-categories: [
+        "All", "Bash Builtins", "Bash Basics", "Filesystem", "Process & Init",
+        "DevOps & VMs", "Networking", "Git & GitHub", "Text & JSON",
+        "Media & FFmpeg", "Math & Variables", "Advanced & Man"
+    ];
+    in-out property <[string]> preset-titles: [];
+    in-out property <int> selected-preset-index: 0;
 
-    callback run-workflow(string);
+    callback add-delay(string);
+    callback add-repeat(string);
+    callback add-command(string);
+    callback add-bash(string);
+    callback add-rust(string);
+    callback add-c(string);
+    callback add-python(string);
+    callback add-note(string);
+    callback select-block(string);
+    callback apply-block-edit(string, string, string);
+    callback apply-and-run-block(string, string, string);
+    callback nest-into-selected-repeat();
+    callback clear-nesting-target();
+    callback delete-selected();
+    callback undo-action();
+    callback redo-action();
+    callback run-blocks();
+    callback run-terminal();
+    callback set-language(string);
+    callback save-workflow(string);
+    callback load-workflow(string);
+    callback export-rust(string);
+    callback filter-presets(string, string);
+    callback add-preset-block(int);
 
-    VerticalBox {
-        padding: 16px;
-        spacing: 12px;
-
-        Text {
-            text: "NexusFlow — Offline Native Automation";
-            color: #f3f4f6;
-            font-size: 20px;
+    FocusScope {
+        key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "z" || event.text == "Z")) {
+                root.undo-action();
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "y" || event.text == "Y")) {
+                root.redo-action();
+                return accept;
+            }
+            reject
         }
 
-        HorizontalBox {
-            spacing: 8px;
+        VerticalBox {
+            padding: 12px;
+            spacing: 9px;
 
             Text {
-                text: "Sleep seconds (f64):";
-                color: #d1d5db;
-                vertical-alignment: center;
+                text: "NexusFlow · Snap-together workflow blocks";
+                color: #f3f4f6;
+                font-size: 22px;
             }
 
-            LineEdit {
-                text <=> root.duration-text;
-                placeholder-text: "1.0";
-                enabled: !root.running;
-            }
-
-            Button {
-                text: root.running ? "Running..." : "Run";
-                enabled: !root.running;
-                clicked => {
-                    root.run-workflow(root.duration-text);
+            HorizontalBox {
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.file-path;
+                    placeholder-text: "workflow.nf.json";
+                    enabled: !root.running;
+                }
+                Button {
+                    text: "Save JSON";
+                    enabled: !root.running;
+                    clicked => { root.save-workflow(root.file-path); }
+                }
+                Button {
+                    text: "Load JSON";
+                    enabled: !root.running;
+                    clicked => { root.load-workflow(root.file-path); }
+                }
+                LineEdit {
+                    width: 190px;
+                    text <=> root.export-path;
+                    placeholder-text: "exported_flow.rs";
+                    enabled: !root.running;
+                }
+                Button {
+                    text: "Export .rs";
+                    enabled: !root.running;
+                    clicked => { root.export-rust(root.export-path); }
                 }
             }
-        }
 
-        Text {
-            text: root.status-text;
-            color: #9ca3af;
-            font-size: 14px;
-            wrap: word-wrap;
+            HorizontalBox {
+                spacing: 7px;
+                Text { text: "Value:"; color: #d1d5db; vertical-alignment: center; }
+                LineEdit {
+                    width: 100px;
+                    text <=> root.param-input;
+                    placeholder-text: "1.0 / 3";
+                    enabled: !root.running;
+                }
+                Button { text: "+ Delay"; enabled: !root.running; clicked => { root.add-delay(root.param-input); } }
+                Button { text: "+ Repeat"; enabled: !root.running; clicked => { root.add-repeat(root.param-input); } }
+                Button {
+                    text: "Snap into selected Repeat";
+                    enabled: !root.running && root.selected-block-id != "";
+                    clicked => { root.nest-into-selected-repeat(); }
+                }
+                Button {
+                    text: "Clear snap target";
+                    enabled: !root.running && root.nesting-target != "";
+                    clicked => { root.clear-nesting-target(); }
+                }
+                Button { text: "Remove selected"; enabled: !root.running; clicked => { root.delete-selected(); } }
+                Button { text: "Undo"; enabled: !root.running; clicked => { root.undo-action(); } }
+                Button { text: "Redo"; enabled: !root.running; clicked => { root.redo-action(); } }
+                Button {
+                    text: root.running ? "Running..." : "Run live";
+                    enabled: !root.running;
+                    clicked => { root.run-blocks(); }
+                }
+                Button {
+                    text: "Run in terminal";
+                    enabled: !root.running;
+                    clicked => { root.run-terminal(); }
+                }
+                Button { text: "Rust target"; enabled: !root.running; clicked => { root.set-language("rust"); } }
+                Button { text: "C target"; enabled: !root.running; clicked => { root.set-language("c"); } }
+                Button { text: "Python target"; enabled: !root.running; clicked => { root.set-language("python"); } }
+            }
+
+            HorizontalBox {
+                spacing: 7px;
+                Text { text: "Command / script / code / note:"; color: #d1d5db; vertical-alignment: center; }
+                TextEdit {
+                    text <=> root.code-input;
+                    placeholder-text: "Command, Bash script, code, or note";
+                    font-family: "monospace";
+                    height: 72px;
+                    vertical-stretch: 0;
+                    horizontal-stretch: 1;
+                    enabled: !root.running;
+                }
+                VerticalBox {
+                    spacing: 4px;
+                    HorizontalBox {
+                        spacing: 4px;
+                        Button { text: "+ Command"; enabled: !root.running; clicked => { root.add-command(root.code-input); } }
+                        Button { text: "+ Bash"; enabled: !root.running; clicked => { root.add-bash(root.code-input); } }
+                        Button { text: "+ Rust"; enabled: !root.running; clicked => { root.add-rust(root.code-input); } }
+                    }
+                    HorizontalBox {
+                        spacing: 4px;
+                        Button { text: "+ C"; enabled: !root.running; clicked => { root.add-c(root.code-input); } }
+                        Button { text: "+ Python"; enabled: !root.running; clicked => { root.add-python(root.code-input); } }
+                        Button { text: "+ Note"; enabled: !root.running; clicked => { root.add-note(root.code-input); } }
+                    }
+                }
+            }
+
+            HorizontalBox {
+                spacing: 8px;
+                Text {
+                    text: "Execution target:";
+                    color: #d1d5db;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.language-name;
+                    color: #a5b4fc;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.nesting-target == "" ? "New blocks snap to the outer stack" : "Next blocks snap into " + root.nesting-target;
+                    color: #fbbf24;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.selected-block-id == "" ? "No block selected" : "Selected: " + root.selected-block-id;
+                    color: #93c5fd;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            HorizontalBox {
+                spacing: 8px;
+                LineEdit {
+                    width: 220px;
+                    text <=> root.preset-search;
+                    placeholder-text: "Search 100+ block presets";
+                    enabled: !root.running;
+                    edited(text) => {
+                        root.filter-presets(text, root.selected-category);
+                    }
+                }
+                ComboBox {
+                    width: 190px;
+                    model: root.preset-categories;
+                    current-value <=> root.selected-category;
+                    enabled: !root.running;
+                    selected(category) => {
+                        root.filter-presets(root.preset-search, category);
+                    }
+                }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.preset-titles;
+                    current-index <=> root.selected-preset-index;
+                    enabled: !root.running && root.preset-titles.length > 0;
+                }
+                Button {
+                    text: "Add Preset";
+                    enabled: !root.running && root.preset-titles.length > 0;
+                    clicked => { root.add-preset-block(root.selected-preset-index); }
+                }
+            }
+
+            Rectangle {
+                height: 170px;
+                background: #141820;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2b303c;
+
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: root.selected-block-id != ""
+                                ? "Editing: " + root.selected-block-id + " (" + root.selected-block-kind + ")"
+                                : "Select a block to edit its payload";
+                            color: #e5e7eb;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text { text: "Delay (s):"; color: #d1d5db; vertical-alignment: center; }
+                        LineEdit {
+                            width: 95px;
+                            text <=> root.editor-timeout;
+                            placeholder-text: "1.0";
+                            enabled: !root.running && root.selected-block-kind == "Delay";
+                        }
+                        Button {
+                            text: "Apply Edit";
+                            enabled: !root.running && root.selected-block-id != "";
+                            clicked => {
+                                root.apply-block-edit(root.selected-block-id, root.editor-code, root.editor-timeout);
+                            }
+                        }
+                        Button {
+                            text: "Apply & Run";
+                            enabled: !root.running && root.selected-block-id != "";
+                            clicked => {
+                                root.apply-and-run-block(root.selected-block-id, root.editor-code, root.editor-timeout);
+                            }
+                        }
+                    }
+
+                    TextEdit {
+                        vertical-stretch: 1;
+                        text <=> root.editor-code;
+                        font-family: "monospace";
+                        wrap: word-wrap;
+                        enabled: !root.running && root.selected-block-kind != "Delay";
+                    }
+                }
+            }
+
+            HorizontalBox {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #171a20;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #2b303c;
+
+                    ScrollView {
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            for blk in root.blocks : HorizontalBox {
+                                Rectangle { width: blk.depth * 24px; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 48px;
+                                    background: blk.accent;
+                                    border-radius: 6px;
+                                    border-width: root.selected-block-id == blk.id ? 2px : 0px;
+                                    border-color: #ffffff;
+
+                                    TouchArea {
+                                        enabled: !root.running;
+                                        clicked => { root.select-block(blk.id); }
+                                    }
+
+                                    HorizontalBox {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: blk.title;
+                                            color: #ffffff;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: blk.param;
+                                            color: #f9fafb;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: blk.status;
+                                            color: #dcfce7;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalBox {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+
+                    Text {
+                        text: "Generated Rust · target " + root.language-name;
+                        color: #d1d5db;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #0c0e12;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2b303c;
+                        ScrollView {
+                            VerticalBox {
+                                padding: 10px;
+                                Text {
+                                    text: root.generated-rust;
+                                    color: #93c5fd;
+                                    font-family: "monospace";
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Live output · stdout / stderr / block timing";
+                        color: #d1d5db;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #0c0e12;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2b303c;
+                        ScrollView {
+                            VerticalBox {
+                                padding: 10px;
+                                Text {
+                                    text: root.live-log;
+                                    color: #d1d5db;
+                                    font-family: "monospace";
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::{topological_order, WorkflowEdge, WorkflowNode};
+use crate::{topological_order, NodeData, WorkflowEdge, WorkflowNode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -17,7 +17,12 @@ pub struct DagEditor {
 
 impl DagEditor {
     pub fn add_node(&mut self, node: WorkflowNode) -> Result<(), String> {
-        if self.current.nodes.iter().any(|existing| existing.id == node.id) {
+        if self
+            .current
+            .nodes
+            .iter()
+            .any(|existing| existing.id == node.id)
+        {
             return Err(format!("Duplicate block id: {}", node.id));
         }
 
@@ -26,11 +31,7 @@ impl DagEditor {
         Ok(())
     }
 
-    pub fn update_node(
-        &mut self,
-        node_id: &str,
-        update: impl FnOnce(&mut WorkflowNode),
-    ) -> bool {
+    pub fn update_node(&mut self, node_id: &str, data: NodeData) -> bool {
         let Some(index) = self
             .current
             .nodes
@@ -40,12 +41,11 @@ impl DagEditor {
             return false;
         };
 
-        let before = self.current.clone();
-        update(&mut self.current.nodes[index]);
-        if self.current != before {
-            self.undo_stack.push(before);
-            self.redo_stack.clear();
+        if self.current.nodes[index].data == data {
+            return true;
         }
+        self.snapshot();
+        self.current.nodes[index].data = data;
         true
     }
 
@@ -146,7 +146,6 @@ impl DagEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeData;
 
     fn node(id: &str) -> WorkflowNode {
         WorkflowNode {
@@ -219,8 +218,9 @@ mod tests {
     fn updates_are_recorded_and_new_edits_clear_redo_history() {
         let mut editor = DagEditor::default();
         editor.add_node(node("A")).unwrap();
-        editor
-            .update_node("A", |node| node.data.label = "Edited".into());
+        let mut data = editor.current.nodes[0].data.clone();
+        data.label = "Edited".into();
+        editor.update_node("A", data);
         assert!(editor.undo());
         assert_eq!(editor.current.nodes[0].data.label, "A");
         assert!(editor.redo());
