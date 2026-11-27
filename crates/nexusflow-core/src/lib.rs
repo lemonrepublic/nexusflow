@@ -1,80 +1,89 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     env,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::mpsc::{self, Sender},
+    thread,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+pub mod dag;
+pub use dag::{DagEditor, GraphState};
 
 static RUN_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Language {
+pub enum Language {
     Rust,
     C,
     Python,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct WorkflowRequest {
-    language: Language,
-    nodes: Vec<WorkflowNode>,
+    pub language: Language,
+    pub nodes: Vec<WorkflowNode>,
     #[serde(default)]
-    edges: Vec<WorkflowEdge>,
+    pub edges: Vec<WorkflowEdge>,
 }
 
-#[derive(Deserialize)]
-struct WorkflowNode {
-    id: String,
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WorkflowNode {
+    pub id: String,
     #[serde(rename = "type")]
-    kind: String,
-    data: NodeData,
+    pub kind: String,
+    pub data: NodeData,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct NodeData {
+pub struct NodeData {
     #[serde(default)]
-    code: String,
+    pub label: String,
     #[serde(default)]
-    seconds: f64,
+    pub code: String,
     #[serde(default)]
-    variable_name: String,
+    pub seconds: f64,
     #[serde(default)]
-    value: String,
+    pub variable_name: String,
     #[serde(default)]
-    condition_value: String,
+    pub value: String,
+    #[serde(default)]
+    pub condition_value: String,
     #[serde(default = "default_operator")]
-    operator: String,
+    pub operator: String,
     #[serde(default)]
-    then_code: String,
+    pub then_code: String,
     #[serde(default)]
-    else_code: String,
+    pub else_code: String,
     #[serde(default)]
-    start: i64,
+    pub start: i64,
     #[serde(default = "default_loop_end")]
-    end: i64,
+    pub end: i64,
     #[serde(default)]
-    body_code: String,
+    pub body_code: String,
     #[serde(default)]
-    path: String,
+    pub path: String,
     #[serde(default)]
-    content: String,
+    pub content: String,
     #[serde(default)]
-    append: bool,
+    pub append: bool,
     #[serde(default)]
-    title: String,
+    pub title: String,
     #[serde(default)]
-    message: String,
+    pub message: String,
     #[serde(default)]
-    executable: String,
+    pub executable: String,
     #[serde(default)]
-    args: Vec<String>,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub note: String,
 }
 
 fn default_operator() -> String {
@@ -85,26 +94,51 @@ fn default_loop_end() -> i64 {
     3
 }
 
-#[derive(Deserialize)]
-struct WorkflowEdge {
-    source: String,
-    target: String,
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WorkflowEdge {
+    pub source: String,
+    pub target: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RunResult {
-    message: String,
-    workspace: String,
+    pub message: String,
+    pub workspace: String,
 }
 
-#[tauri::command]
-pub fn run_workflow(request: WorkflowRequest) -> Result<RunResult, String> {
+#[derive(Clone, Debug)]
+pub enum StreamEvent {
+    NodeStarted { id: String, label: String },
+    OutputLine { stream: &'static str, line: String },
+    NodeFinished { id: String, elapsed_ms: u128 },
+    NodeFailed { id: String, elapsed_ms: u128, message: String },
+    WorkflowFinished,
+    WorkflowFailed { message: String },
+}
+
+struct PreparedWorkflow {
+    workspace: PathBuf,
+    executable: PathBuf,
+    language: Language,
+}
+
+fn prepare_workflow(
+    request: &WorkflowRequest,
+    marker_prefix: Option<&str>,
+) -> Result<(PreparedWorkflow, Vec<(String, String)>), String> {
     if request.nodes.is_empty() {
         return Err("Add at least one block before running the workflow.".into());
     }
 
     let ordered = topological_order(&request.nodes, &request.edges)?;
-    let source = generate_source(request.language, &ordered)?;
+    let node_labels = ordered
+        .iter()
+        .map(|node| (node.id.clone(), node.data.label.clone()))
+        .collect();
+    let source = match marker_prefix {
+        Some(prefix) => generate_source_with_markers(request.language, &ordered, prefix)?,
+        None => generate_source(request.language, &ordered)?,
+    };
     let workspace = create_workspace()?;
     let (source_path, executable, compile_args, runner) = match request.language {
         Language::Rust => (
@@ -156,22 +190,211 @@ pub fn run_workflow(request: WorkflowRequest) -> Result<RunResult, String> {
         }
     }
 
+    Ok((
+        PreparedWorkflow {
+            workspace,
+            executable,
+            language: request.language,
+        },
+        node_labels,
+    ))
+}
+
+pub fn run_workflow(request: WorkflowRequest) -> Result<RunResult, String> {
+    let (prepared, _) = prepare_workflow(&request, None)?;
     let terminal = find_terminal().ok_or_else(|| {
         format!(
             "No supported terminal found. Install alacritty, kitty, gnome-terminal, or xterm. Workflow files are in {}",
-            workspace.display()
+            prepared.workspace.display()
         )
     })?;
     launch_terminal(
         &terminal,
-        &workspace,
-        &executable,
-        matches!(request.language, Language::Python),
+        &prepared.workspace,
+        &prepared.executable,
+        matches!(prepared.language, Language::Python),
     )?;
 
     Ok(RunResult {
         message: format!("Workflow launched in {}.", terminal.name),
-        workspace: workspace.display().to_string(),
+        workspace: prepared.workspace.display().to_string(),
+    })
+}
+
+pub fn run_workflow_live(
+    request: WorkflowRequest,
+    tx: &Sender<StreamEvent>,
+) -> Result<RunResult, String> {
+    let result = run_workflow_live_inner(request, tx);
+    match &result {
+        Ok(_) => {
+            let _ = tx.send(StreamEvent::WorkflowFinished);
+        }
+        Err(message) => {
+            let _ = tx.send(StreamEvent::WorkflowFailed {
+                message: message.clone(),
+            });
+        }
+    }
+    result
+}
+
+fn run_workflow_live_inner(
+    request: WorkflowRequest,
+    tx: &Sender<StreamEvent>,
+) -> Result<RunResult, String> {
+    let marker_prefix = format!(
+        "__NEXUSFLOW_{}_{}_EVENT__",
+        std::process::id(),
+        RUN_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let (prepared, node_labels) = prepare_workflow(&request, Some(&marker_prefix))?;
+    let mut command = match prepared.language {
+        Language::Python => {
+            let python = find_in_path("python3")
+                .ok_or_else(|| "Could not find python3 on PATH.".to_string())?;
+            let mut command = Command::new(python);
+            command.arg(&prepared.executable);
+            command
+        }
+        Language::Rust | Language::C => Command::new(&prepared.executable),
+    };
+    let mut child = command
+        .current_dir(&prepared.workspace)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start workflow process: {error}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not capture workflow stdout.".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Could not capture workflow stderr.".to_string())?;
+    let (output_tx, output_rx) = mpsc::channel();
+    let stdout_reader = spawn_output_reader(stdout, "stdout", output_tx.clone());
+    let stderr_reader = spawn_output_reader(stderr, "stderr", output_tx.clone());
+    drop(output_tx);
+
+    let mut active_node: Option<(usize, Instant)> = None;
+    for (stream, line) in output_rx {
+        if stream == "stdout" {
+            if let Some((kind, index)) = parse_marker(&line, &marker_prefix) {
+                let Some((id, label)) = node_labels.get(index) else {
+                    let _ = tx.send(StreamEvent::OutputLine {
+                        stream: "stderr",
+                        line: format!("Ignored invalid workflow marker index {index}."),
+                    });
+                    continue;
+                };
+                match kind {
+                    MarkerKind::Start => {
+                        active_node = Some((index, Instant::now()));
+                        let _ = tx.send(StreamEvent::NodeStarted {
+                            id: id.clone(),
+                            label: label.clone(),
+                        });
+                    }
+                    MarkerKind::Finish => {
+                        if let Some((active_index, started)) = active_node.take() {
+                            if active_index == index {
+                                let _ = tx.send(StreamEvent::NodeFinished {
+                                    id: id.clone(),
+                                    elapsed_ms: started.elapsed().as_millis(),
+                                });
+                            } else {
+                                active_node = Some((active_index, started));
+                                let _ = tx.send(StreamEvent::OutputLine {
+                                    stream: "stderr",
+                                    line: format!(
+                                        "Workflow marker order mismatch: expected block {}, received {index}.",
+                                        active_index + 1
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let _ = tx.send(StreamEvent::OutputLine { stream, line });
+    }
+
+    let stdout_result = stdout_reader
+        .join()
+        .map_err(|_| "Workflow stdout reader stopped unexpectedly.".to_string())?;
+    let stderr_result = stderr_reader
+        .join()
+        .map_err(|_| "Workflow stderr reader stopped unexpectedly.".to_string())?;
+    stdout_result?;
+    stderr_result?;
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not wait for workflow process: {error}"))?;
+    if let Some((index, started)) = active_node {
+        if let Some((id, _)) = node_labels.get(index) {
+            let message = if status.success() {
+                "Workflow exited before the block reported completion.".to_string()
+            } else {
+                format!("Workflow process exited with status {status}.")
+            };
+            let _ = tx.send(StreamEvent::NodeFailed {
+                id: id.clone(),
+                elapsed_ms: started.elapsed().as_millis(),
+                message: message.clone(),
+            });
+        }
+    }
+    if !status.success() {
+        return Err(format!("Workflow process failed with status {status}."));
+    }
+    if active_node.is_some() {
+        return Err("Workflow exited before the active block completed.".into());
+    }
+
+    Ok(RunResult {
+        message: "Workflow completed.".into(),
+        workspace: prepared.workspace.display().to_string(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum MarkerKind {
+    Start,
+    Finish,
+}
+
+fn parse_marker(line: &str, prefix: &str) -> Option<(MarkerKind, usize)> {
+    let marker = line.strip_prefix(prefix)?;
+    let (kind, index) = marker.split_once(':')?;
+    let kind = match kind {
+        "START" => MarkerKind::Start,
+        "FINISH" => MarkerKind::Finish,
+        _ => return None,
+    };
+    Some((kind, index.parse().ok()?))
+}
+
+fn spawn_output_reader<R>(
+    reader: R,
+    stream: &'static str,
+    tx: Sender<(&'static str, String)>,
+) -> thread::JoinHandle<Result<(), String>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            let line = line.map_err(|error| format!("Could not read workflow {stream}: {error}"))?;
+            tx.send((stream, line))
+                .map_err(|_| format!("Workflow {stream} receiver disconnected."))?;
+        }
+        Ok(())
     })
 }
 
@@ -223,9 +446,25 @@ fn topological_order<'a>(
 }
 
 fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String, String> {
+    generate_source_inner(language, nodes, None)
+}
+
+fn generate_source_with_markers(
+    language: Language,
+    nodes: &[&WorkflowNode],
+    marker_prefix: &str,
+) -> Result<String, String> {
+    generate_source_inner(language, nodes, Some(marker_prefix))
+}
+
+fn generate_source_inner(
+    language: Language,
+    nodes: &[&WorkflowNode],
+    marker_prefix: Option<&str>,
+) -> Result<String, String> {
     let mut body = String::new();
     let mut variables = std::collections::HashSet::new();
-    for node in nodes {
+    for (index, node) in nodes.iter().enumerate() {
         let fields = [
             node.data.code.as_str(),
             node.data.variable_name.as_str(),
@@ -239,19 +478,22 @@ fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String
             node.data.title.as_str(),
             node.data.message.as_str(),
             node.data.executable.as_str(),
+            node.data.note.as_str(),
         ];
         if fields.iter().any(|field| field.contains('\0'))
             || node.data.args.iter().any(|arg| arg.contains('\0'))
         {
             return Err(format!("Block {} contains a NUL character.", node.id));
         }
+        if let Some(prefix) = marker_prefix {
+            append_execution_marker(&mut body, language, prefix, index, MarkerKind::Start);
+        }
         match node.kind.as_str() {
             "codeNode" => {
-                if node.data.code.trim().is_empty() {
-                    continue;
+                if !node.data.code.trim().is_empty() {
+                    body.push_str(&node.data.code);
+                    body.push('\n');
                 }
-                body.push_str(&node.data.code);
-                body.push('\n');
             }
             "delayNode" => {
                 if !node.data.seconds.is_finite() || !(0.0..=86_400.0).contains(&node.data.seconds)
@@ -264,7 +506,7 @@ fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String
                 let seconds = node.data.seconds;
                 match language {
                     Language::Rust => body.push_str(&format!(
-                        "std::thread::sleep(std::time::Duration::from_secs_f64({seconds}));\n"
+                        "std::thread::sleep(std::time::Duration::from_secs_f64({seconds:?}));\n"
                     )),
                     Language::C => {
                         body.push_str(&format!("usleep((useconds_t)({seconds} * 1000000));\n"))
@@ -441,11 +683,22 @@ fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String
                     &node.data.args,
                 ));
             }
+            "noteNode" => match language {
+                Language::Rust => body.push_str(&format!(
+                    "let _ = {}.to_string();\n",
+                    string_literal(language, &node.data.note)
+                )),
+                Language::C => body.push_str("(void)0;\n"),
+                Language::Python => body.push_str("pass\n"),
+            },
             kind => {
                 return Err(format!(
                     "Block type '{kind}' is not supported by this MVP yet."
                 ))
             }
+        }
+        if let Some(prefix) = marker_prefix {
+            append_execution_marker(&mut body, language, prefix, index, MarkerKind::Finish);
         }
     }
     if body.trim().is_empty() {
@@ -459,6 +712,37 @@ fn generate_source(language: Language, nodes: &[&WorkflowNode]) -> Result<String
         ),
         Language::Python => format!("import time\nimport subprocess\n\n{body}"),
     })
+}
+
+fn append_execution_marker(
+    body: &mut String,
+    language: Language,
+    prefix: &str,
+    index: usize,
+    kind: MarkerKind,
+) {
+    let name = match kind {
+        MarkerKind::Start => "START",
+        MarkerKind::Finish => "FINISH",
+    };
+    let marker = format!("{prefix}{name}:{index}");
+    match language {
+        Language::Rust => {
+            body.push_str("{ use std::io::Write as _; println!(");
+            body.push_str(&format!("{marker:?}"));
+            body.push_str("); std::io::stdout().flush().expect(\"flush workflow marker\"); }\n");
+        }
+        Language::C => {
+            body.push_str("printf(\"%s\\n\", ");
+            body.push_str(&string_literal(language, &marker));
+            body.push_str("); fflush(stdout);\n");
+        }
+        Language::Python => {
+            body.push_str("print(");
+            body.push_str(&string_literal(language, &marker));
+            body.push_str(", flush=True)\n");
+        }
+    }
 }
 
 const C_HELPERS: &str = r#"static int run_command(char **argv) {
@@ -723,6 +1007,7 @@ mod tests {
             id: id.into(),
             kind: kind.into(),
             data: NodeData {
+                label: kind.into(),
                 code: code.into(),
                 seconds,
                 variable_name: String::new(),
@@ -741,6 +1026,7 @@ mod tests {
                 message: String::new(),
                 executable: String::new(),
                 args: Vec::new(),
+                note: String::new(),
             },
         }
     }
@@ -799,6 +1085,14 @@ mod tests {
         let python = generate_source(Language::Python, &nodes).unwrap();
         assert!(python.contains("import time"));
         assert!(python.contains("time.sleep(0.5)"));
+    }
+
+    #[test]
+    fn generates_valid_rust_float_literal_for_whole_second_delay() {
+        let delay = node("wait", "delayNode", "", 1.0);
+        let rust = generate_source(Language::Rust, &[&delay]).unwrap();
+
+        assert!(rust.contains("Duration::from_secs_f64(1.0)"));
     }
 
     #[test]

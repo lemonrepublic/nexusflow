@@ -1,9 +1,5 @@
-# Dependencies and build output
-/node_modules/
-/dist/
+# Build output
 /target/
-/src-tauri/target/
-/src-tauri/gen/
 
 # Local environment and credentials
 .env
@@ -12,9 +8,6 @@
 
 # Logs and test output
 *.log
-npm-debug.log*
-yarn-debug.log*
-pnpm-debug.log*
 coverage/
 
 # Editor and temporary files
@@ -22,8 +15,6 @@ coverage/
 *.swp
 *.swo
 *~
-.vite/
-
 # Rust backup files
 **/*.rs.bk
 

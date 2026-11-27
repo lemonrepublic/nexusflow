@@ -1,0 +1,16 @@
+[package]
+name = "nexusflow"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[workspace]
+members = ["crates/nexusflow-core"]
+resolver = "2"
+
+[dependencies]
+nexusflow-core = { path = "crates/nexusflow-core" }
+slint = "1.19.1"
+
+[build-dependencies]
+slint-build = "1.19.1"

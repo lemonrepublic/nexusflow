@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NexusFlow
+Comment=Native workflow runner
+Exec=nexusflow
+Icon=nexusflow
+Categories=Development;
+Terminal=false
